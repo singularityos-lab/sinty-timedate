@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/signal"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+
+	"github.com/singularityos-lab/libsingularity/src/system/core/go/busname"
 
 	"github.com/singularityos-lab/sinty-timedate/internal/timedated"
 )
@@ -43,12 +46,8 @@ func main() {
 	if err := svc.Export(); err != nil {
 		log.Fatalf("export: %v", err)
 	}
-	reply, err := conn.RequestName(timedated.BusName, dbus.NameFlagDoNotQueue)
-	if err != nil {
+	if err := busname.Own(context.Background(), conn, timedated.BusName); err != nil {
 		log.Fatalf("request name %s: %v", timedated.BusName, err)
-	}
-	if reply != dbus.RequestNameReplyPrimaryOwner {
-		log.Fatalf("%s already owned (systemd-timedated running?) - not starting", timedated.BusName)
 	}
 
 	sig := make(chan os.Signal, 1)

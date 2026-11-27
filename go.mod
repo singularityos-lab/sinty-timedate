@@ -7,4 +7,4 @@ require (
 	golang.org/x/sys v0.47.0
 )
 
-require github.com/singularityos-lab/libsingularity/src/system/core/go v0.0.0-20261110070824-24eabd60ec25
+require github.com/singularityos-lab/libsingularity/src/system/core/go v0.0.0-20261127223421-167e749fe078
