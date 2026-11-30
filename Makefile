@@ -1,26 +1,26 @@
 BIN := sinty-timedate
 DAEMON := sinty-timedated
 PREFIX ?= /usr
+FOUNDATION ?= foundation
+FOUNDATIONC ?= foundationc
 
-.PHONY: all build test vet install clean
+.PHONY: all build test check install clean
 
 all: build
 
 build:
-	go build -o $(BIN) ./cmd/sinty-timedate
-	go build -o $(DAEMON) ./cmd/sinty-timedated
-
-release:
-	go build -trimpath -ldflags "-s -w" -o $(BIN) ./cmd/sinty-timedate
-	go build -trimpath -ldflags "-s -w" -o $(DAEMON) ./cmd/sinty-timedated
+	$(FOUNDATION) build cli -o $(BIN)
+	$(FOUNDATION) build . -o $(DAEMON)
 
 test:
-	go test ./...
+	cd core && TZ=Europe/Rome $(FOUNDATION) test .
 
-vet:
-	go vet ./...
+check:
+	$(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	cd core && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	cd cli && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
 
-install: release
+install: build
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
 	install -Dm755 $(DAEMON) $(DESTDIR)$(PREFIX)/libexec/$(DAEMON)
 	install -Dm644 packaging/org.freedesktop.timedate1.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.freedesktop.timedate1.conf

@@ -1,0 +1,347 @@
+package sinty.timedated
+
+import busservice
+import dbus
+import linux
+import sinty.timedate
+import std.text
+
+fn busName() String {
+    "org.freedesktop.timedate1"
+}
+
+fn object() busservice.Object {
+    busservice.Object {
+        Path = "/org/freedesktop/timedate1"
+        Interface = busName()
+        Methods = "SetTime SetTimezone SetLocalRTC SetNTP ListTimezones"
+    }
+}
+
+fn introspection() String {
+    var description = busservice.NewIntrospection(object().Path)
+    description.Introspectable()
+    description.Properties()
+    description.Interface(busName())
+    description.Method("SetTime")
+    description.In("usec_utc", "x")
+    description.In("relative", "b")
+    description.In("interactive", "b")
+    description.Method("SetTimezone")
+    description.In("timezone", "s")
+    description.In("interactive", "b")
+    description.Method("SetLocalRTC")
+    description.In("local_rtc", "b")
+    description.In("fix_system", "b")
+    description.In("interactive", "b")
+    description.Method("SetNTP")
+    description.In("use_ntp", "b")
+    description.In("interactive", "b")
+    description.Method("ListTimezones")
+    description.Out("timezones", "as")
+    description.Property("Timezone", "s", "read")
+    description.Property("LocalRTC", "b", "read")
+    description.Property("CanNTP", "b", "read")
+    description.Property("NTP", "b", "read")
+    description.Property("NTPSynchronized", "b", "read")
+    description.Property("TimeUSec", "t", "read")
+    description.Property("RTCTimeUSec", "t", "read")
+    description.Peer()
+    description.Text()
+}
+
+// Returns the time the clock chip shows in microseconds since 1970 UTC,
+// or 0 when it cannot be read or shows a time before 1970.
+fn chipMicroseconds(system timedate.System) u64 {
+    const stamp = timedate.ChipStamp(system.LocalRTC()) else {
+        return 0
+    }
+    if stamp <= 0 return 0
+    var micros u64 = 0
+    var left = stamp
+    while left > 0 {
+        var step i64 = 1
+        var worth u64 = 1000000
+        while step * 2 <= left {
+            step = step * 2
+            worth = worth * 2
+        }
+        micros += worth
+        left -= step
+    }
+    micros
+}
+
+fn published(system timedate.System) busservice.Values {
+    var values = busservice.NoValues()
+    values.Text("Timezone", system.CurrentZone())
+    values.Flag("LocalRTC", system.LocalRTC())
+    values.Flag("CanNTP", timedate.HasServiceManager())
+    values.Flag("NTP", timedate.IsNTPActive())
+    values.Flag("NTPSynchronized", timedate.IsSynchronized())
+    values.Long("TimeUSec", linux.ClockMicroseconds())
+    values.Long("RTCTimeUSec", chipMicroseconds(system))
+    values
+}
+
+// What a method that changes something asks for.
+struct change {
+    micros i64
+    zone String
+    first bool
+    second bool
+    interactive bool
+    valid bool
+}
+
+fn expected(member String) String {
+    if member == "SetTime" return "xbb"
+    if member == "SetTimezone" return "sb"
+    if member == "SetLocalRTC" return "bbb"
+    "bb"
+}
+
+fn readChange(call dbus.Message) change {
+    var wanted = change {
+        micros = 0
+        zone = ""
+        first = false
+        second = false
+        interactive = false
+        valid = false
+    }
+    if call.Signature != expected(call.Member) return wanted
+    const arguments = call.Arguments()
+    match arguments {
+        None: wanted
+        Some(decoder): {
+            var reader = decoder
+            if call.Member == "SetTime" {
+                wanted.micros = reader.Int64()
+                wanted.first = reader.Bool()
+            }
+            if call.Member == "SetTimezone" {
+                wanted.zone = reader.String()
+            }
+            if call.Member == "SetLocalRTC" {
+                wanted.first = reader.Bool()
+                wanted.second = reader.Bool()
+            }
+            if call.Member == "SetNTP" {
+                wanted.first = reader.Bool()
+            }
+            wanted.interactive = reader.Bool()
+            wanted.valid = !reader.Failed()
+            wanted
+        }
+    }
+}
+
+// What one change did: the reply, and the properties to announce.
+struct outcome {
+    reply own dbus.Message
+    changed String
+}
+
+fn done(call dbus.Message, changed String) outcome {
+    outcome { reply = dbus.NewReturn(call) changed = text.Copy(changed) }
+}
+
+fn refused(call dbus.Message, reason String) outcome {
+    outcome { reply = busservice.Refused(call, reason) changed = "" }
+}
+
+fn failed(call dbus.Message, reason String) outcome {
+    outcome { reply = busservice.Failed(call, reason) changed = "" }
+}
+
+fn named(call dbus.Message, error String, reason String) outcome {
+    const name = "org.freedesktop.timedate1." + error
+    outcome { reply = dbus.NewFailure(call, name, reason) changed = "" }
+}
+
+fn syncChip(local bool) void {
+    // A machine without a clock chip still has its time set.
+    discard timedate.SyncRTCFromSystem(local)
+}
+
+// Splits microseconds into whole seconds, rounded down, and the rest.
+struct instant {
+    seconds i64
+    micros i64
+}
+
+fn split(micros i64) instant {
+    var seconds = micros / 1000000
+    var rest = micros % 1000000
+    if rest < 0 {
+        seconds -= 1
+        rest += 1000000
+    }
+    instant { seconds = seconds micros = rest }
+}
+
+fn now() i64 {
+    var out i64 = 0
+    var left = linux.ClockMicroseconds()
+    var unit i64 = 1
+    while left > 0 {
+        if (left & 1) == 1 {
+            out += unit
+        }
+        left = left >> 1
+        unit = unit * 2
+    }
+    out
+}
+
+fn setTime(call dbus.Message, system timedate.System, wanted change) outcome {
+    var target = wanted.micros
+    if wanted.first {
+        target += now()
+    }
+    const moment = split(target)
+    const local = linux.LocalTimeOf(moment.seconds) else {
+        return refused(call, "time out of range")
+    }
+    if local.Year < 1970 || local.Year > 9999 return refused(call, "time out of range")
+    timedate.SetSystemClock(moment.seconds, moment.micros * 1000) else reason {
+        return failed(call, reason)
+    }
+    syncChip(system.LocalRTC())
+    done(call, "TimeUSec RTCTimeUSec")
+}
+
+fn setTimezone(call dbus.Message, system timedate.System, zone String) outcome {
+    if zone == system.CurrentZone() return done(call, "")
+    system.SetZone(zone) else reason {
+        return refused(call, reason)
+    }
+    linux.ReloadZone()
+    if system.LocalRTC() {
+        syncChip(true)
+    }
+    done(call, "Timezone RTCTimeUSec")
+}
+
+fn setLocalRTC(call dbus.Message, system timedate.System, wanted change) outcome {
+    if wanted.first == system.LocalRTC() return done(call, "")
+    system.SetLocalRTC(wanted.first) else reason {
+        return failed(call, reason)
+    }
+    if !wanted.second {
+        syncChip(wanted.first)
+        return done(call, "LocalRTC TimeUSec RTCTimeUSec")
+    }
+    const stamp = timedate.ChipStamp(wanted.first)
+    match stamp {
+        Ok(seconds): {
+            // A clock that cannot be set stays as it is.
+            discard timedate.SetSystemClock(seconds, 0)
+        }
+        Err(reason): {}
+    }
+    done(call, "LocalRTC TimeUSec RTCTimeUSec")
+}
+
+fn setNTP(call dbus.Message, enable bool) outcome {
+    if !timedate.HasServiceManager() {
+        return named(call, "NoNTPSupport", "NTP not supported")
+    }
+    if enable == timedate.IsNTPActive() return done(call, "")
+    timedate.SetNTP(enable) else reason {
+        return failed(call, reason)
+    }
+    done(call, "NTP NTPSynchronized")
+}
+
+fn applyChange(call dbus.Message, system timedate.System, wanted change) outcome {
+    const member = text.Copy(call.Member)
+    if member == "SetTime" return setTime(call, system, wanted)
+    if member == "SetTimezone" return setTimezone(call, system, wanted.zone)
+    if member == "SetLocalRTC" return setLocalRTC(call, system, wanted)
+    setNTP(call, wanted.first)
+}
+
+fn permission(member String) String {
+    if member == "SetTime" return "org.freedesktop.timedate1.set-time"
+    if member == "SetTimezone" return "org.freedesktop.timedate1.set-timezone"
+    if member == "SetLocalRTC" return "org.freedesktop.timedate1.set-local-rtc"
+    "org.freedesktop.timedate1.set-ntp"
+}
+
+// Serves one change: checks the caller, applies it, announces what
+// changed and answers.
+fn serveChange(&bus busservice.Bus, call dbus.Message, system timedate.System) void {
+    const wanted = readChange(call)
+    if !wanted.valid {
+        bus.Answer(call, busservice.InvalidArguments(call))
+        return
+    }
+    if call.Member == "SetTime" && timedate.IsNTPActive() {
+        const reason = "Automatic time synchronization is enabled"
+        const refusal = named(call, "AutomaticTimeSyncEnabled", reason)
+        const outcome { reply changed } = refusal
+        bus.Answer(call, $reply)
+        return
+    }
+    const authority = busservice.SystemAuthority()
+    if !authority.Allows(&bus, call, permission(call.Member), wanted.interactive) {
+        bus.Answer(call, busservice.Denied(call, "not authorized"))
+        return
+    }
+    const applied = applyChange(call, system, wanted)
+    const outcome { reply changed } = applied
+    if changed != "" {
+        bus.Announce(object().Changed(published(system), changed))
+    }
+    bus.Answer(call, $reply)
+}
+
+fn zonesReply(call dbus.Message, system timedate.System) own dbus.Message {
+    var reply = dbus.NewReturn(call)
+    const created = dbus.NewEncoder()
+    match created {
+        None: reply
+        Some(encoder): {
+            var body = encoder
+            const zones = system.ListZones()
+            const mark = body.BeginArray(4)
+            var index = 0
+            while index < zones.Len() {
+                body.String(zones.At(index))
+                index += 1
+            }
+            body.EndArray(mark)
+            // A reply that cannot carry its list goes out empty.
+            discard reply.SetArguments("as", $body)
+            reply
+        }
+    }
+}
+
+fn serveMethod(&bus busservice.Bus, call dbus.Message, system timedate.System) void {
+    if call.Member != "ListTimezones" {
+        serveChange(&bus, call, system)
+        return
+    }
+    if call.Signature != "" {
+        bus.Answer(call, busservice.InvalidArguments(call))
+        return
+    }
+    bus.Answer(call, zonesReply(call, system))
+}
+
+// Serves one call to the service.
+fn Serve(&bus busservice.Bus, call dbus.Message, system timedate.System) void {
+    const here = object()
+    const route = here.Route(call)
+    match route {
+        Peer: bus.Answer(call, busservice.PeerReply(call, text.Copy(bus.ServerID)))
+        Introspect: bus.Answer(call, here.Described(call, introspection()))
+        Properties: bus.Answer(call, here.ReadOnly(call, published(system)))
+        Method: serveMethod(&bus, call, system)
+        NoMethod: bus.Answer(call, busservice.UnknownMethod(call))
+        NoInterface: bus.Answer(call, busservice.UnknownInterface(call))
+    }
+}

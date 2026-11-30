@@ -1,8 +1,7 @@
-# build artifacts
 /sinty-timedate
-*.test
-*.out
+/sinty-timedated
+/.foundation/
+**/.foundation/
 
-# editor / os
 .DS_Store
 *.swp

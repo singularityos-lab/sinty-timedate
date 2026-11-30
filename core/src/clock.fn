@@ -1,0 +1,210 @@
+package sinty.timedate
+
+import linux
+import sintysystem
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+// Names the unit that keeps the clock on network time.
+fn timeService() String {
+    "chrony.service"
+}
+
+// Names the socket of the service manager.
+fn controlSocket() String {
+    "/run/atom/control.sock"
+}
+
+fn truthy(value String) bool {
+    const lower = texts.Lower(value)
+    lower == "1" || lower == "true" || lower == "yes" || lower == "on"
+}
+
+// Reads a yes or no given on a command line.
+fn ParseBoolArg(value String) Result<bool, String> {
+    if truthy(value) return .Ok(true)
+    const lower = texts.Lower(value)
+    if lower == "0" || lower == "false" || lower == "no" || lower == "off" {
+        return .Ok(false)
+    }
+    .Err("expected a boolean (true/false), got " + texts.Quoted(value))
+}
+
+methods System {
+    // Tells whether the clock chip is kept in local time and not in UTC.
+    fn LocalRTC(self) bool {
+        const content = fs.ReadTextSync(self.Config, 1048576) else {
+            return false
+        }
+        var local = false
+        const lines = texts.Lines(content)
+        var index = 0
+        while index < lines.Len() {
+            const line = texts.Trim(lines.At(index))
+            index += 1
+            if line == "" || text.StartsWith(line, "#") continue
+            const halves = texts.Cut(line, "=")
+            if halves.Found && texts.Trim(halves.Before) == "LOCAL_RTC" {
+                local = truthy(texts.Trim(halves.After))
+            }
+        }
+        local
+    }
+
+    // Keeps whether the clock chip is in local time.
+    fn SetLocalRTC(self, local bool) Result<void, String> {
+        var value = "false"
+        if local {
+            value = "true"
+        }
+        const body = "# Managed by sinty-timedate\nLOCAL_RTC=" + value + "\n"
+        sysfiles.WriteAtomic(self.Config, body, 420)
+    }
+}
+
+// Reports whether the kernel holds the clock to follow a time source.
+fn IsSynchronized() bool {
+    const state = sintysystem.ClockSynchronized() else {
+        return false
+    }
+    state
+}
+
+fn digits(value String) bool {
+    const size = text.ByteLen(value)
+    if size == 0 return false
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code < 48 || code > 57 return false
+        index += 1
+    }
+    true
+}
+
+fn processRunning(name String) bool {
+    const entries = sysfiles.Children("/proc")
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if !digits(entry) continue
+        const command = fs.ReadTextSync("/proc/" + entry + "/comm", 4096) else {
+            continue
+        }
+        if texts.Trim(command) == name return true
+    }
+    false
+}
+
+// Reports whether the service that follows network time runs.
+fn IsNTPActive() bool {
+    const state = sintysystem.ServiceState(timeService())
+    match state {
+        Ok(found): found == "active"
+        Err(error): processRunning("chronyd")
+    }
+}
+
+// Reports whether there is a service manager to start and stop network
+// time with.
+fn HasServiceManager() bool {
+    sysfiles.Exists(controlSocket())
+}
+
+// Starts or stops network time. `missing` tells there is no service
+// manager to ask.
+fn SetNTP(enable bool) Result<void, String> {
+    if !HasServiceManager() return .Err(NoServiceManager())
+    var verb = "stop"
+    if enable {
+        verb = "start"
+    }
+    sintysystem.ControlService(verb, timeService()) else error {
+        return .Err(sintysystem.Describe(error))
+    }
+    .Ok
+}
+
+// Says that there is no service manager to ask.
+fn NoServiceManager() String {
+    "the sinit control socket is not present"
+}
+
+// Sets the clock of the system to a time in seconds since 1970 UTC.
+fn SetSystemClock(seconds i64, nanoseconds i64) Result<void, String> {
+    linux.SetClock(seconds, nanoseconds) else error {
+        return .Err("set system clock: " + linux.Describe(error))
+    }
+    .Ok
+}
+
+// Returns the time the clock chip shows, in seconds since 1970 UTC, read
+// as local time or as UTC.
+fn ChipStamp(local bool) Result<i64, String> {
+    const chip = sintysystem.ReadChip() else error {
+        return .Err("read RTC: " + sintysystem.Describe(error))
+    }
+    const stamp = chipSeconds(chip, local)
+    match stamp {
+        Ok(seconds): .Ok(seconds)
+        Err(error): .Err("read RTC: " + linux.Describe(error))
+    }
+}
+
+fn chipSeconds(chip sintysystem.ChipTime, local bool) Result<i64, linux.Error> {
+    if local {
+        return linux.LocalStamp(
+            chip.Year,
+            chip.Month,
+            chip.Day,
+            chip.Hour,
+            chip.Minute,
+            chip.Second
+        )
+    }
+    linux.UTCStamp(chip.Year, chip.Month, chip.Day, chip.Hour, chip.Minute, chip.Second)
+}
+
+fn fieldsOf(seconds i64, local bool) Result<linux.LocalTime, linux.Error> {
+    if local return linux.LocalTimeOf(seconds)
+    linux.UTCTimeOf(seconds)
+}
+
+// Sets the clock chip from the clock of the system, in local time or in
+// UTC.
+fn SyncRTCFromSystem(local bool) Result<void, String> {
+    const now = linux.ClockMicroseconds() / 1000000
+    const seconds = signed(now)
+    const fields = fieldsOf(seconds, local) else error {
+        return .Err("write RTC: " + linux.Describe(error))
+    }
+    const chip = sintysystem.ChipTime {
+        Year = fields.Year
+        Month = fields.Month
+        Day = fields.Day
+        Hour = fields.Hour
+        Minute = fields.Minute
+        Second = fields.Second
+    }
+    sintysystem.WriteChip(chip) else error {
+        return .Err("write RTC: " + sintysystem.Describe(error))
+    }
+    .Ok
+}
+
+fn signed(value u64) i64 {
+    var out i64 = 0
+    var left = value
+    var unit i64 = 1
+    while left > 0 {
+        if (left & 1) == 1 {
+            out += unit
+        }
+        left = left >> 1
+        unit = unit * 2
+    }
+    out
+}

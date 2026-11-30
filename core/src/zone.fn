@@ -1,0 +1,249 @@
+package sinty.timedate
+
+import linux
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+// Where a system keeps its time settings.
+struct System {
+    // Names the link the C library reads the local time zone from.
+    Localtime String
+    // Names the file that holds the name of the zone as text.
+    Timezone String
+    // Names the file that holds the settings of this program.
+    Config String
+    // Names the directory of the time zone database.
+    Zoneinfo String
+
+    // Returns the name of the time zone of the system, such as
+    // `Europe/Rome`: where the link points, then what the text file says,
+    // then the zone whose file is the same as the one in use; `n/a` when
+    // nothing tells.
+    fn CurrentZone(self) String {
+        const link = self.zoneLink()
+        const pointed = linux.ReadLink(link)
+        match pointed {
+            Ok(target): {
+                const zone = zoneFromPath(target)
+                if zone != "" return zone
+            }
+            Err(error): {}
+        }
+        if link != self.Localtime {
+            const beside = wholeTrimmed(sysfiles.Parent(link) + "/timezone")
+            if beside != "" return beside
+        }
+        const written = wholeTrimmed(self.Timezone)
+        if written != "" return written
+        const matched = self.zoneByContent()
+        if matched != "" return matched
+        "n/a"
+    }
+
+    // Follows the links from the local time file to the one that points
+    // into the zone database.
+    fn zoneLink(self) String {
+        var link = text.Copy(self.Localtime)
+        var steps = 0
+        while steps < 4 {
+            steps += 1
+            const pointed = linux.ReadLink(link) else {
+                return link
+            }
+            if found(pointed, "zoneinfo/") return link
+            if text.StartsWith(pointed, "/") {
+                link = cleaned(pointed)
+            } else {
+                link = cleaned(sysfiles.Parent(link) + "/" + pointed)
+            }
+        }
+        link
+    }
+
+    fn zoneByContent(self) String {
+        const status = linux.Status(self.Localtime) else {
+            return ""
+        }
+        if status.Size == 0 return ""
+        self.matching(self.Zoneinfo, "")
+    }
+
+    // Walks a directory of the database in the order of its names and
+    // returns the first zone whose file holds what the local time file
+    // holds.
+    fn matching(self, directory String, prefix String) String {
+        const names = sysfiles.Children(directory)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            const path = directory + "/" + name
+            if isDirectory(path) {
+                const below = self.matching(path, prefix + name + "/")
+                if below != "" return below
+                continue
+            }
+            if !zoneNamed(prefix + name) continue
+            const same = linux.SameContent(path, self.Localtime) else {
+                continue
+            }
+            if same return prefix + name
+        }
+        ""
+    }
+
+    fn collect(self, directory String, prefix String, &zones texts.List) void {
+        const names = sysfiles.Children(directory)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            const path = directory + "/" + name
+            const status = linux.LinkStatus(path) else {
+                continue
+            }
+            if status.IsDirectory() {
+                self.collect(path, prefix + name + "/", &zones)
+                continue
+            }
+            if status.IsSymbolicLink() || !zoneNamed(prefix + name) continue
+            zones.Append(prefix + name)
+        }
+    }
+
+    // Lists every zone of the database, sorted. Other names for a zone,
+    // kept as links, are left out.
+    fn ListZones(self) texts.List {
+        var zones = texts.NewList()
+        self.collect(self.Zoneinfo, "", &zones)
+        zones.Sorted()
+    }
+
+    // Reports whether a name is a zone of the database.
+    fn ValidZone(self, name String) bool {
+        if name == "" || found(name, "..") || text.StartsWith(name, "/") {
+            return false
+        }
+        if cleaned(name) != name return false
+        const status = linux.Status(self.Zoneinfo + "/" + name) else {
+            return false
+        }
+        if status.IsDirectory() return false
+        zoneNamed(name)
+    }
+
+    // Makes a zone the time zone of the system: the link is replaced in
+    // one step, so that a reader always finds one, and the name is
+    // written beside it.
+    fn SetZone(self, name String) Result<void, String> {
+        if !self.ValidZone(name) {
+            return .Err(
+                "invalid or unknown timezone " + texts.Quoted(name) +
+                " (see: sinty-timedate list-timezones)"
+            )
+        }
+        const link = self.zoneLink()
+        var target = "../usr/share/zoneinfo/" + name
+        var record = text.Copy(self.Timezone)
+        if link != self.Localtime {
+            target = self.Zoneinfo + "/" + name
+            record = sysfiles.Parent(link) + "/timezone"
+        }
+        const scratch = sysfiles.Parent(link) + "/.sinty-timedate-localtime"
+        // A scratch link left by a run that was interrupted is in the way.
+        discard fs.RemoveFile(scratch)
+        linux.SymbolicLink(target, scratch) else {
+            return .Err("create timezone symlink: cannot write " + scratch)
+        }
+        fs.Replace(scratch, link) else {
+            // The scratch link is only litter now.
+            discard fs.RemoveFile(scratch)
+            return .Err("install timezone symlink: cannot replace " + link)
+        }
+        sysfiles.WriteAtomic(record, name + "\n", 420) else reason {
+            return .Err("write " + record + ": " + reason)
+        }
+        .Ok
+    }
+}
+
+// Names the settings of a running system.
+fn NewSystem() System {
+    System {
+        Localtime = "/etc/localtime"
+        Timezone = "/etc/timezone"
+        Config = "/etc/sinty-timedate.conf"
+        Zoneinfo = "/usr/share/zoneinfo"
+    }
+}
+
+fn found(haystack String, needle String) bool {
+    const at = text.Find(haystack, needle)
+    match at {
+        None: false
+        Some(index): true
+    }
+}
+
+fn isDirectory(path String) bool {
+    const status = linux.LinkStatus(path) else {
+        return false
+    }
+    status.IsDirectory()
+}
+
+fn wholeTrimmed(path String) String {
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return ""
+    }
+    texts.Trim(content)
+}
+
+// Returns the zone a path into the database names, or nothing when the
+// path does not lead there.
+fn zoneFromPath(target String) String {
+    const at = text.Find(target, "zoneinfo/")
+    match at {
+        None: ""
+        Some(index): texts.Slice(target, index + 9, text.ByteLen(target))
+    }
+}
+
+// Writes a path without empty or `.` parts, and with each `..` taking
+// away the part before it.
+fn cleaned(path String) String {
+    const rooted = text.StartsWith(path, "/")
+    const parts = texts.Split(path, 47)
+    var kept = texts.NewList()
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" || part == "." continue
+        const last = kept.Len() - 1
+        if part == ".." && last >= 0 && kept.At(last) != ".." {
+            kept = kept.WithoutAt(last)
+            continue
+        }
+        if part == ".." && rooted continue
+        kept.Append(text.Copy(part))
+    }
+    const joined = texts.Join(kept, "/")
+    if rooted return "/" + joined
+    if joined == "" return "."
+    joined
+}
+
+// Reports whether a file of the database, named from its root, is a
+// time zone and not one of the tables kept beside them.
+fn zoneNamed(name String) bool {
+    if name == "" return false
+    if text.StartsWith(name, "posix/") || text.StartsWith(name, "right/") return false
+    if text.EndsWith(name, ".tab") || text.EndsWith(name, ".list") return false
+    if text.EndsWith(name, ".zi") || name == "leapseconds" return false
+    if name == "localtime" || name == "Factory" return false
+    const first = texts.ByteAt(name, 0)
+    first < 97 || first > 122
+}

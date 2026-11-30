@@ -79,14 +79,15 @@ survive a reboot.
 ## Build
 
     make build            # ./sinty-timedate and ./sinty-timedated
-    make release          # stripped binaries for the image
     make test
-    go build ./...        # plain build
+    make check            # formatting and lint
 
-Requires Go >= 1.25, Linux and cgo. The RTC, the kernel clock state and the
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+1.0.0, Foundation Build and Linux. The RTC, the kernel clock state and the
 sinit control socket go through `libsinty-system-core` from libsingularity,
-found with pkg-config as `sinty-system-1`. The other dependencies are
-`golang.org/x/sys/unix` and `github.com/godbus/dbus/v5` for the daemon.
+which must be installed with its header; the `sintysystem` package binds it.
+The `busservice`, `dbus`, `linux`, `sysfiles` and `texts` packages come from
+the Foundation registry.
 
 ## Use of Generative AI
 

@@ -1,0 +1,198 @@
+package sinty.timedate
+
+import linux
+import std.env
+import std.format
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+fn scratchRoot() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        None: "/tmp"
+        Some(path): text.Copy(path)
+    }
+}
+
+fn shown(result Result<void, String>, root String) String {
+    match result {
+        Ok: "<nil>"
+        Err(reason): texts.Replace(reason, root, "%r")
+    }
+}
+
+fn fileText(path String) String {
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return texts.Quoted("none")
+    }
+    texts.Quoted(content)
+}
+
+fn yes(value bool) String {
+    if value return "true"
+    "false"
+}
+
+fn put(path String, content String) void {
+    const written = sysfiles.WriteAtomic(path, content, 420)
+    match written {
+        Ok: {}
+        Err(reason): panic(reason)
+    }
+}
+
+fn point(path String, target String) void {
+    // The link may not be there yet.
+    discard fs.RemoveFile(path)
+    if !sysfiles.MakeDirectories(sysfiles.Parent(path)) {
+        panic("no directory")
+    }
+    linux.SymbolicLink(target, path) else {
+        panic("cannot link " + path)
+    }
+}
+
+fn forget(root String) void {
+    // Each of these may be absent.
+    discard fs.RemoveFile(root + "/localtime")
+    // As above.
+    discard fs.RemoveFile(root + "/timezone")
+    // As above.
+    discard fs.RemoveTree(root + "/alt", 64, 8)
+    // As above.
+    discard fs.RemoveTree(root + "/a", 64, 8)
+    // As above.
+    discard fs.RemoveTree(root + "/c", 64, 8)
+}
+
+fn afterSet(system System, root String, name String) String {
+    var out = shown(system.SetZone(name), root) + "\n"
+    var target = "none"
+    const pointed = linux.ReadLink(system.Localtime)
+    match pointed {
+        Ok(found): {
+            target = texts.Replace(found, root, "%r")
+        }
+        Err(error): {}
+    }
+    out + "link=" + target + " tz=" + fileText(system.Timezone) + " valid=" +
+        yes(system.ValidZone(name)) + "\n"
+}
+
+fn parsed(argument String) String {
+    const read = ParseBoolArg(argument)
+    match read {
+        Ok(value): yes(value) + " <nil>\n"
+        Err(reason): "false " + reason + "\n"
+    }
+}
+
+fn wall(argument String) String {
+    const read = ParseWallTime(argument)
+    match read {
+        Ok(seconds): format.I64(seconds) + "\n"
+        Err(reason): "error\n"
+    }
+}
+
+fn secondsOf(value String) i64 {
+    var out i64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        out = out * 10 + number(value, index, 1)
+        index += 1
+    }
+    out
+}
+
+fn saved(system System, root String, local bool) String {
+    shown(system.SetLocalRTC(local), root) + "\n" + fileText(system.Config) + "\n"
+}
+
+fn prepared(system System, root String, operation String, argument String) bool {
+    if operation == "link" {
+        point(system.Localtime, argument)
+        return true
+    }
+    if operation == "linkat" {
+        const halves = texts.Cut(argument, " ")
+        point(root + "/" + halves.Before, halves.After)
+        return true
+    }
+    if operation == "copy" {
+        // The file may not be there yet.
+        discard fs.RemoveFile(system.Localtime)
+        linux.CopyFile(system.Zoneinfo + "/" + argument, system.Localtime, 420) else {
+            panic("no zone file")
+        }
+        return true
+    }
+    if operation == "write-tz" {
+        put(system.Timezone, argument)
+        return true
+    }
+    if operation == "conf" {
+        put(system.Config, argument)
+        return true
+    }
+    if operation == "rm" {
+        forget(root)
+        return true
+    }
+    false
+}
+
+fn answered(system System, root String, operation String, argument String) String {
+    if operation == "zone" return system.CurrentZone() + "\n"
+    if operation == "set" return afterSet(system, root, argument)
+    if operation == "localrtc" return yes(system.LocalRTC()) + "\n"
+    if operation == "rtc" return saved(system, root, argument == "true")
+    if operation == "bool" return parsed(argument)
+    if operation == "wall" return wall(argument)
+    if operation == "status" return system.StatusAt(secondsOf(argument))
+    const zones = system.ListZones()
+    format.I32(zones.Len()) + " " + texts.Join(zones, " ") + "\n"
+}
+
+test "time settings are read and changed as the reference does" {
+    const wanted = fs.ReadTextSync("testdata/go.txt", 4194304) else {
+        panic("no reference")
+    }
+    const script = fs.ReadTextSync("testdata/script.txt", 4194304) else {
+        panic("no script")
+    }
+    const root = fs.CreateTempDirectory(scratchRoot(), "timedate-") else {
+        panic("no scratch directory")
+    }
+    const system = System {
+        Localtime = root + "/localtime"
+        Timezone = root + "/timezone"
+        Config = root + "/conf"
+        Zoneinfo = "/usr/share/zoneinfo"
+    }
+    var out = ""
+    const lines = texts.Split(script, 10)
+    var index = 0
+    while index + 1 < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const halves = texts.Cut(line, " ")
+        out += "> " + line + "\n"
+        var argument = texts.Replace(halves.After, "\\n", "\n")
+        argument = texts.Replace(argument, "%z", system.Zoneinfo)
+        argument = texts.Replace(argument, "%r", root)
+        if prepared(system, root, halves.Before, argument) continue
+        out += answered(system, root, halves.Before, argument)
+    }
+    if out != wanted {
+        put(scratchRoot() + "/timedate-got.txt", out)
+    }
+    fs.RemoveTree(root, 64, 8) else {
+        panic("cannot remove the directory")
+    }
+    expect(out == wanted)
+}

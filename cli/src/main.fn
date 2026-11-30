@@ -1,0 +1,140 @@
+package sinty.timedatectl
+
+import linux
+import sinty.timedate
+import std.io
+import std.text
+import texts
+
+fn say(message String) void {
+    // Nothing can be done about a standard output that is closed.
+    discard io.WriteStdoutText(message)
+}
+
+fn complain(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText(message)
+}
+
+fn fail(message String) i32 {
+    complain("sinty-timedate: " + message + "\n")
+    1
+}
+
+fn needsRoot(verb String) i32 {
+    fail("operation " + verb + " requires root (EUID 0)")
+}
+
+fn usage() String {
+    const commands = "  sinty-timedate [status]                 show the current time settings\n" +
+        "  sinty-timedate list-timezones           list all known timezones\n" +
+        "  sinty-timedate set-timezone ZONE        set the system timezone (root)\n" +
+        "  sinty-timedate set-time \"Y-M-D H:M:S\"    set the system clock and RTC (root)\n" +
+        "  sinty-timedate set-ntp true|false        " +
+        "enable/disable network time via chrony (root)\n" +
+        "  sinty-timedate set-local-rtc true|false  " +
+        "keep the RTC in local time instead of UTC (root)\n" +
+        "  sinty-timedate --help                    show this help\n\n"
+    "sinty-timedate - query and set the system clock, timezone, and RTC on SintyOS\n\n" +
+        "Usage:\n" + commands +
+        "Privileged commands require EUID 0. Network time is driven through sinit\n" +
+        "(chrony.service); the clock, timezone, and RTC are read and written directly,\n" +
+        "so this works without systemd.\n"
+}
+
+fn listZones(system timedate.System) i32 {
+    const zones = system.ListZones()
+    var index = 0
+    while index < zones.Len() {
+        say(zones.At(index) + "\n")
+        index += 1
+    }
+    0
+}
+
+fn setZone(system timedate.System, args texts.List) i32 {
+    if args.Len() != 2 return fail("set-timezone: expected exactly one ZONE argument")
+    if linux.User() != 0 return needsRoot("set-timezone")
+    system.SetZone(args.At(1)) else reason {
+        return fail("set-timezone: " + reason)
+    }
+    0
+}
+
+fn setTime(system timedate.System, args texts.List) i32 {
+    if args.Len() != 2 {
+        return fail("set-time: expected exactly one \"YYYY-MM-DD HH:MM:SS\" argument")
+    }
+    if linux.User() != 0 return needsRoot("set-time")
+    if timedate.IsNTPActive() {
+        return fail("Failed to set time: Automatic time synchronization is enabled")
+    }
+    const seconds = timedate.ParseWallTime(args.At(1)) else reason {
+        return fail("set-time: " + reason)
+    }
+    timedate.SetSystemClock(seconds, 0) else reason {
+        return fail("set-time: " + reason)
+    }
+    timedate.SyncRTCFromSystem(system.LocalRTC()) else reason {
+        return fail("set-time: system clock set but RTC update failed: " + reason)
+    }
+    0
+}
+
+fn setNTP(args texts.List) i32 {
+    if args.Len() != 2 return fail("set-ntp: expected true or false")
+    const enable = timedate.ParseBoolArg(args.At(1)) else reason {
+        return fail("set-ntp: " + reason)
+    }
+    if linux.User() != 0 return needsRoot("set-ntp")
+    timedate.SetNTP(enable) else reason {
+        if reason == timedate.NoServiceManager() {
+            complain("set-ntp: not running under sinit, nothing to do\n")
+            return 0
+        }
+        return fail("set-ntp: " + reason)
+    }
+    0
+}
+
+fn setLocalRTC(system timedate.System, args texts.List) i32 {
+    if args.Len() != 2 return fail("set-local-rtc: expected true or false")
+    const local = timedate.ParseBoolArg(args.At(1)) else reason {
+        return fail("set-local-rtc: " + reason)
+    }
+    if linux.User() != 0 return needsRoot("set-local-rtc")
+    system.SetLocalRTC(local) else reason {
+        return fail("set-local-rtc: " + reason)
+    }
+    timedate.SyncRTCFromSystem(local) else reason {
+        return fail("set-local-rtc: preference saved but RTC update failed: " + reason)
+    }
+    0
+}
+
+fn status(system timedate.System) i32 {
+    say(system.Status())
+    0
+}
+
+fn main(arguments [String]) i32 {
+    var args = texts.NewList()
+    for value in arguments {
+        args.Append(text.Copy(value))
+    }
+    const system = timedate.NewSystem()
+    if args.Len() == 0 return status(system)
+    const verb = args.At(0)
+    if verb == "-h" || verb == "--help" || verb == "help" {
+        say(usage())
+        return 0
+    }
+    if verb == "status" return status(system)
+    if verb == "list-timezones" return listZones(system)
+    if verb == "set-timezone" return setZone(system, args)
+    if verb == "set-time" return setTime(system, args)
+    if verb == "set-ntp" return setNTP(args)
+    if verb == "set-local-rtc" return setLocalRTC(system, args)
+    complain("sinty-timedate: unknown command " + texts.Quoted(verb) + "\n\n" + usage())
+    2
+}

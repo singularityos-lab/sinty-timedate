@@ -1,0 +1,178 @@
+package sinty.timedate
+
+import linux
+import sintysystem
+import std.format
+import std.text
+import texts
+
+fn number(value String, start u64, length u64) i64 {
+    var out i64 = 0
+    var index u64 = 0
+    while index < length {
+        const code = texts.ByteAt(value, start + index)
+        if code < 48 || code > 57 return -1
+        out = out * 10
+        var left = code - 48
+        while left > 0 {
+            out += 1
+            left -= 1
+        }
+        index += 1
+    }
+    out
+}
+
+fn daysIn(year i64, month i64) i64 {
+    if month == 2 {
+        const leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        if leap return 29
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 return 30
+    31
+}
+
+fn wallShaped(value String) bool {
+    if text.ByteLen(value) != 19 return false
+    const dashes = texts.ByteAt(value, 4) == 45 && texts.ByteAt(value, 7) == 45
+    const colons = texts.ByteAt(value, 13) == 58 && texts.ByteAt(value, 16) == 58
+    dashes && colons && texts.ByteAt(value, 10) == 32
+}
+
+// Reads a `YYYY-MM-DD HH:MM:SS` date and time in the time zone of the
+// system, and returns it in seconds since 1970 UTC.
+fn ParseWallTime(value String) Result<i64, String> {
+    const refusal = "invalid time " + texts.Quoted(value) +
+        " (want \"YYYY-MM-DD HH:MM:SS\")"
+    if !wallShaped(value) return .Err(refusal)
+    const year = number(value, 0, 4)
+    const month = number(value, 5, 2)
+    const day = number(value, 8, 2)
+    const hour = number(value, 11, 2)
+    const minute = number(value, 14, 2)
+    const second = number(value, 17, 2)
+    if year < 0 || month < 1 || month > 12 return .Err(refusal)
+    if day < 1 || day > daysIn(year, month) return .Err(refusal)
+    const clock = hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+    if !clock || second < 0 || second > 59 return .Err(refusal)
+    const stamp = linux.LocalStamp(year, month, day, hour, minute, second) else {
+        return .Err(refusal)
+    }
+    .Ok(stamp)
+}
+
+fn two(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}
+
+fn four(value i64) String {
+    var out = format.I64(value)
+    while text.ByteLen(out) < 4 {
+        out = "0" + out
+    }
+    out
+}
+
+fn weekday(index i64) String {
+    if index == 0 return "Sun"
+    if index == 1 return "Mon"
+    if index == 2 return "Tue"
+    if index == 3 return "Wed"
+    if index == 4 return "Thu"
+    if index == 5 return "Fri"
+    "Sat"
+}
+
+// Writes a date and time as `Mon 2026-11-30 15:04:05`.
+fn stamped(moment linux.LocalTime) String {
+    weekday(moment.Weekday) + " " + four(moment.Year) + "-" + two(moment.Month) + "-" +
+        two(moment.Day) + " " + two(moment.Hour) + ":" + two(moment.Minute) + ":" +
+        two(moment.Second)
+}
+
+fn field(label String, value String) String {
+    texts.PadLeft(label, 25) + ": " + value + "\n"
+}
+
+fn yesNo(value bool) String {
+    if value return "yes"
+    "no"
+}
+
+fn chipLine() String {
+    const chip = sintysystem.ReadChip() else {
+        return "n/a"
+    }
+    const stamp = linux.UTCStamp(
+        chip.Year,
+        chip.Month,
+        chip.Day,
+        chip.Hour,
+        chip.Minute,
+        chip.Second
+    ) else {
+        return "n/a"
+    }
+    const moment = linux.UTCTimeOf(stamp) else {
+        return "n/a"
+    }
+    stamped(moment)
+}
+
+// Writes the zone of a moment as `Europe/Rome (CET, +0100)`.
+fn zoneField(zone String, seconds i64, offset i64) String {
+    var sign = "+"
+    var ahead = offset
+    if ahead < 0 {
+        sign = "-"
+        ahead = 0 - ahead
+    }
+    const hours = ahead / 3600
+    const minutes = (ahead % 3600) / 60
+    zone + " (" + linux.ZoneName(seconds) + ", " + sign + two(hours) + two(minutes) + ")"
+}
+
+methods System {
+    // Writes the time settings of the system the way `timedatectl` shows
+    // them, at a moment given in seconds since 1970 UTC.
+    fn StatusAt(self, seconds i64) String {
+        var out = ""
+        var offset i64 = 0
+        const local = linux.LocalTimeOf(seconds)
+        match local {
+            Ok(moment): {
+                offset = moment.Offset
+                const name = linux.ZoneName(seconds)
+                out += field("Local time", stamped(moment) + " " + name)
+            }
+            Err(error): {
+                out += field("Local time", "n/a")
+            }
+        }
+        const universal = linux.UTCTimeOf(seconds)
+        match universal {
+            Ok(moment): {
+                out += field("Universal time", stamped(moment) + " UTC")
+            }
+            Err(error): {
+                out += field("Universal time", "n/a")
+            }
+        }
+        out += field("RTC time", chipLine())
+        out += field("Time zone", zoneField(self.CurrentZone(), seconds, offset))
+        out += field("System clock synchronized", yesNo(IsSynchronized()))
+        var running = "inactive"
+        if IsNTPActive() {
+            running = "active"
+        }
+        out += field("NTP service", running)
+        out + field("RTC in local TZ", yesNo(self.LocalRTC()))
+    }
+
+    // Writes the time settings of the system now.
+    fn Status(self) String {
+        self.StatusAt(signed(linux.ClockMicroseconds() / 1000000))
+    }
+}
