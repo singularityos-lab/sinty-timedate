@@ -78,7 +78,7 @@ survive a reboot.
 
 ## Build
 
-    make build            # ./sinty-timedate and ./sinty-timedated
+    make build            # build/sinty-timedate and build/sinty-timedated
     make test
     make check            # formatting and lint
 

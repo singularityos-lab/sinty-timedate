@@ -3,7 +3,7 @@ name sinty.timedated
 version 1.0.0
 language 1
 source src
-dependency sinty.timedate 1.0.0 path core
+dependency sinty.timedate 1.0.0 path ../core
 dependency busservice ^0.1.2 registry foundation
 dependency dbus ^0.1.0 registry foundation
 dependency linux ^0.1.11 registry foundation

@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member core core library
+member sinty-timedate sinty-timedate
+member sinty-timedated sinty-timedated
